@@ -1,6 +1,6 @@
 <?php
 /**
- * TokenChecker - High-speed Telegram Bot Token Checker & Webhook Manager (PHP CLI & Hardened HTTP API).
+ * TokenChecker - High-speed Telegram Bot Token Checker, Inspector & Webhook Manager (PHP CLI & Hardened HTTP API).
  *
  * @author  Sobhan Bagherian
  * @license MIT
@@ -8,14 +8,36 @@
 
 declare(strict_types=1);
 
-const TOKENCHECKER_VERSION = '1.0.0';
+const TOKENCHECKER_VERSION = '1.1.0';
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const TOKEN_REGEX = '/^\d{6,15}:[A-Za-z0-9_-]{25,64}$/';
+const TOKEN_EXTRACT_REGEX = '/\b\d{6,15}:[A-Za-z0-9_-]{25,64}\b/';
 const DEFAULT_WORKERS = 10;
 const MAX_WORKERS = 50;
 const DEFAULT_TIMEOUT = 10;
 const DEFAULT_RETRIES = 2;
 const MAX_RETRY_AFTER = 15;
+
+/**
+ * Resolve runtime defaults from environment variables when CLI/HTTP values are omitted.
+ */
+function envDefaultInt(string $name, int $fallback, int $min, int $max): int
+{
+    $raw = getenv($name);
+    if ($raw === false || trim($raw) === '') {
+        return $fallback;
+    }
+    return max($min, min((int) $raw, $max));
+}
+
+function envDefaultProxy(): ?string
+{
+    $raw = getenv('TOKENCHECKER_PROXY');
+    if ($raw === false || trim($raw) === '') {
+        return null;
+    }
+    return trim($raw);
+}
 
 /**
  * Mask a Telegram bot token secret while preserving bot ID and last 4 characters.
@@ -64,6 +86,36 @@ function parseTokensFromText(string $content): array
         if ($token === '' || str_starts_with($token, '#')) {
             continue;
         }
+        if (isset($seen[$token])) {
+            $duplicates++;
+            continue;
+        }
+        $seen[$token] = true;
+        $unique[] = $token;
+    }
+
+    return [
+        'tokens' => $unique,
+        'duplicates' => $duplicates,
+    ];
+}
+
+/**
+ * Extract and deduplicate Telegram bot tokens from unstructured text/log files.
+ *
+ * @return array{tokens: list<string>, duplicates: int}
+ */
+function extractTokensFromRawText(string $content): array
+{
+    if (preg_match_all(TOKEN_EXTRACT_REGEX, $content, $matches) === false) {
+        return ['tokens' => [], 'duplicates' => 0];
+    }
+
+    $seen = [];
+    $unique = [];
+    $duplicates = 0;
+
+    foreach ($matches[0] as $token) {
         if (isset($seen[$token])) {
             $duplicates++;
             continue;
@@ -347,6 +399,97 @@ function serializeWebhookInfo(array $info): array
 }
 
 /**
+ * Inspect a single bot concurrently (getMe, webhook, commands, name, description).
+ *
+ * @return array<string, mixed>
+ */
+function inspectBot(TelegramClient $client, string $token, bool $mask = false): array
+{
+    $tokLabel = $mask ? maskToken($token) : $token;
+    $meResp = $client->call($token, 'getMe');
+    if (($meResp['ok'] ?? false) !== true) {
+        return [
+            'token' => $tokLabel,
+            'ok' => false,
+            'error' => (string) ($meResp['description'] ?? 'Unauthorized'),
+        ];
+    }
+
+    $extras = $client->callBatch([
+        ['key' => 'webhook', 'token' => $token, 'method' => 'getWebhookInfo'],
+        ['key' => 'commands', 'token' => $token, 'method' => 'getMyCommands'],
+        ['key' => 'name', 'token' => $token, 'method' => 'getMyName'],
+        ['key' => 'description', 'token' => $token, 'method' => 'getMyDescription'],
+    ], 4);
+
+    $wh = $extras['webhook'] ?? ['ok' => false, 'description' => 'Failed'];
+    $cmd = $extras['commands'] ?? ['ok' => false];
+    $name = $extras['name'] ?? ['ok' => false];
+    $desc = $extras['description'] ?? ['ok' => false];
+
+    return [
+        'token' => $tokLabel,
+        'ok' => true,
+        'bot' => serializeBotInfo($meResp['result'] ?? []),
+        'webhook' => ($wh['ok'] ?? false)
+            ? serializeWebhookInfo($wh['result'] ?? [])
+            : ['error' => (string) ($wh['description'] ?? 'Error')],
+        'commands' => ($cmd['ok'] ?? false) ? ($cmd['result'] ?? []) : [],
+        'name' => ($name['ok'] ?? false) ? (string) ($name['result']['name'] ?? '') : '',
+        'description' => ($desc['ok'] ?? false) ? (string) ($desc['result']['description'] ?? '') : '',
+    ];
+}
+
+/**
+ * Parse command entries from array or comma/newline string ('start=Start bot').
+ *
+ * @param array<int, mixed>|string $raw
+ * @return list<array{command: string, description: string}>
+ */
+function parseCommandSpecs(array|string $raw): array
+{
+    $commands = [];
+
+    if (is_array($raw)) {
+        foreach ($raw as $item) {
+            if (is_array($item) && isset($item['command'], $item['description'])) {
+                $name = ltrim(strtolower(trim((string) $item['command'])), '/');
+                $desc = trim((string) $item['description']);
+                if ($name !== '' && $desc !== '') {
+                    $commands[] = ['command' => $name, 'description' => $desc];
+                }
+            } elseif (is_string($item)) {
+                foreach (parseCommandSpecs($item) as $parsed) {
+                    $commands[] = $parsed;
+                }
+            }
+        }
+        return $commands;
+    }
+
+    $lines = preg_split('/[\r\n,]+/', $raw) ?: [];
+    foreach ($lines as $line) {
+        $entry = trim($line);
+        if ($entry === '') {
+            continue;
+        }
+        $sep = str_contains($entry, '=') ? '=' : (str_contains($entry, ':') ? ':' : '');
+        if ($sep === '') {
+            throw new InvalidArgumentException("Invalid command format '{$entry}'. Use 'command=description'.");
+        }
+        [$name, $desc] = explode($sep, $entry, 2);
+        $cmdName = ltrim(strtolower(trim($name)), '/');
+        $cmdDesc = trim($desc);
+        if ($cmdName === '' || $cmdDesc === '') {
+            throw new InvalidArgumentException("Invalid command entry '{$entry}'.");
+        }
+        $commands[] = ['command' => $cmdName, 'description' => $cmdDesc];
+    }
+
+    return $commands;
+}
+
+/**
  * Validate a batch of tokens concurrently using getMe and optional getWebhookInfo.
  *
  * @param list<string> $tokens
@@ -597,7 +740,6 @@ function formatResults(
         return $csv === false ? '' : $csv;
     }
 
-    // Plain text format
     if ($mode === 'tokens') {
         $out = '';
         foreach ($validResults as $res) {
@@ -715,6 +857,63 @@ function runWebhookBatch(
 }
 
 /**
+ * Execute getMyCommands / setMyCommands / deleteMyCommands across tokens concurrently.
+ *
+ * @param list<string> $tokens
+ * @param list<array{command: string, description: string}> $commands
+ * @return list<array<string, mixed>>
+ */
+function runCommandsBatch(
+    array $tokens,
+    string $action,
+    TelegramClient $client,
+    array $commands = [],
+    int $workers = DEFAULT_WORKERS,
+    bool $mask = false
+): array {
+    $method = match ($action) {
+        'info' => 'getMyCommands',
+        'set' => 'setMyCommands',
+        'delete' => 'deleteMyCommands',
+        default => throw new InvalidArgumentException("Unsupported commands action: {$action}"),
+    };
+
+    $payload = match ($action) {
+        'info' => null,
+        'set' => ['commands' => $commands],
+        'delete' => [],
+    };
+
+    $requests = [];
+    foreach ($tokens as $idx => $token) {
+        $requests[] = [
+            'key' => $idx,
+            'token' => $token,
+            'method' => $method,
+            'payload' => $payload,
+        ];
+    }
+
+    $responses = $client->callBatch($requests, $workers);
+    $output = [];
+
+    foreach ($tokens as $idx => $token) {
+        $resp = $responses[$idx] ?? ['ok' => false, 'description' => 'No response'];
+        $entry = [
+            'token' => $mask ? maskToken($token) : $token,
+            'ok' => (bool) ($resp['ok'] ?? false),
+            'description' => (string) ($resp['description'] ?? ''),
+        ];
+        if ($action === 'info' && $entry['ok']) {
+            $entry['commands'] = $resp['result'] ?? [];
+        }
+        $output[] = $entry;
+    }
+
+    return $output;
+}
+
+/**
  * Send JSON HTTP response and exit.
  *
  * @param array<string, mixed>|list<mixed> $data
@@ -726,6 +925,39 @@ function sendJsonResponse(array $data, int $statusCode = 200): never
     header('X-Content-Type-Options: nosniff');
     echo json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
     exit;
+}
+
+/**
+ * Read raw token input safely from HTTP POST payload or uploaded file.
+ *
+ * @param array<string, mixed> $body
+ */
+function readHttpInputText(array $body): string
+{
+    if (isset($_FILES['file']) && is_array($_FILES['file'])) {
+        $uploadErr = (int) ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE);
+        $tmpName = (string) ($_FILES['file']['tmp_name'] ?? '');
+        if ($uploadErr === UPLOAD_ERR_OK && $tmpName !== '' && is_uploaded_file($tmpName)) {
+            return (string) file_get_contents($tmpName);
+        }
+        if ($uploadErr !== UPLOAD_ERR_NO_FILE) {
+            sendJsonResponse(['error' => 'File upload failed.'], 400);
+        }
+    }
+
+    if (isset($body['raw_text'])) {
+        return (string) $body['raw_text'];
+    }
+    if (isset($body['tokens'])) {
+        return is_array($body['tokens'])
+            ? implode("\n", array_map('strval', $body['tokens']))
+            : (string) $body['tokens'];
+    }
+    if (isset($body['token'])) {
+        return (string) $body['token'];
+    }
+
+    return '';
 }
 
 /**
@@ -748,7 +980,19 @@ function handleHttpRequest(): never
             'status' => 'ready',
             'endpoints' => [
                 'POST /checker.php' => [
-                    'actions' => ['check', 'webhook_info', 'webhook_set', 'webhook_delete'],
+                    'actions' => [
+                        'check',
+                        'inspect',
+                        'extract',
+                        'webhook_info',
+                        'webhook_set',
+                        'webhook_delete',
+                        'commands_info',
+                        'commands_set',
+                        'commands_delete',
+                        'send_message',
+                        'updates',
+                    ],
                     'content_types' => ['application/json', 'multipart/form-data'],
                 ],
             ],
@@ -760,8 +1004,6 @@ function handleHttpRequest(): never
     }
 
     $contentType = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? ''));
-    $body = [];
-
     if (str_contains($contentType, 'application/json')) {
         $raw = file_get_contents('php://input');
         $decoded = json_decode($raw === false ? '' : $raw, true);
@@ -777,26 +1019,34 @@ function handleHttpRequest(): never
     $workers = max(1, min((int) ($body['workers'] ?? DEFAULT_WORKERS), MAX_WORKERS));
     $timeout = max(1, min((int) ($body['timeout'] ?? DEFAULT_TIMEOUT), 60));
     $retries = max(0, min((int) ($body['retries'] ?? DEFAULT_RETRIES), 5));
-    $proxy = isset($body['proxy']) ? trim((string) $body['proxy']) : null;
+    $proxy = isset($body['proxy']) ? trim((string) $body['proxy']) : envDefaultProxy();
     $mask = filter_var($body['mask'] ?? false, FILTER_VALIDATE_BOOLEAN);
     $checkFormat = !filter_var($body['no_format_check'] ?? false, FILTER_VALIDATE_BOOLEAN);
 
-    // Collect tokens safely from JSON array, string, or uploaded file (never local filesystem paths)
-    $rawText = '';
-    if (isset($_FILES['file']) && is_array($_FILES['file'])) {
-        $uploadErr = (int) ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE);
-        $tmpName = (string) ($_FILES['file']['tmp_name'] ?? '');
-        if ($uploadErr === UPLOAD_ERR_OK && $tmpName !== '' && is_uploaded_file($tmpName)) {
-            $rawText = (string) file_get_contents($tmpName);
-        } elseif ($uploadErr !== UPLOAD_ERR_NO_FILE) {
-            sendJsonResponse(['error' => 'File upload failed.'], 400);
+    $rawText = readHttpInputText($body);
+    $client = new TelegramClient($timeout, $proxy, $retries);
+
+    if ($action === 'extract') {
+        if (trim($rawText) === '') {
+            sendJsonResponse(['error' => 'No text or file provided to extract tokens from.'], 400);
         }
-    } elseif (isset($body['tokens'])) {
-        $rawText = is_array($body['tokens'])
-            ? implode("\n", array_map('strval', $body['tokens']))
-            : (string) $body['tokens'];
-    } elseif (isset($body['token'])) {
-        $rawText = (string) $body['token'];
+        $extracted = extractTokensFromRawText($rawText);
+        $tokens = $extracted['tokens'];
+        $duplicates = $extracted['duplicates'];
+        $doCheck = filter_var($body['check'] ?? false, FILTER_VALIDATE_BOOLEAN);
+
+        if ($doCheck && $tokens !== []) {
+            $mode = strtolower(trim((string) ($body['mode'] ?? 'full')));
+            $fetchWebhook = in_array($mode, ['webhook', 'full'], true);
+            $results = checkTokensBatch($tokens, $client, $workers, true, $fetchWebhook);
+            sendJsonResponse(buildCheckReportPayload($results, $mode, $mask, $duplicates), 200);
+        }
+
+        sendJsonResponse([
+            'extracted_count' => count($tokens),
+            'duplicates_skipped' => $duplicates,
+            'tokens' => $mask ? array_map('maskToken', $tokens) : $tokens,
+        ], 200);
     }
 
     $parsed = parseTokensFromText($rawText);
@@ -806,8 +1056,6 @@ function handleHttpRequest(): never
     if ($tokens === []) {
         sendJsonResponse(['error' => 'No tokens provided. Pass "token", "tokens", or upload "file".'], 400);
     }
-
-    $client = new TelegramClient($timeout, $proxy, $retries);
 
     if ($action === 'check') {
         $mode = strtolower(trim((string) ($body['mode'] ?? 'tokens')));
@@ -844,6 +1092,14 @@ function handleHttpRequest(): never
         sendJsonResponse(buildCheckReportPayload($results, $mode, $mask, $duplicates), 200);
     }
 
+    if ($action === 'inspect') {
+        $items = [];
+        foreach ($tokens as $tok) {
+            $items[] = inspectBot($client, $tok, $mask);
+        }
+        sendJsonResponse(['results' => $items], 200);
+    }
+
     if (in_array($action, ['webhook_info', 'webhook_set', 'webhook_delete'], true)) {
         $whAction = substr($action, strlen('webhook_'));
         $params = [];
@@ -857,7 +1113,7 @@ function handleHttpRequest(): never
             if (!empty($body['secret_token'])) {
                 $params['secret_token'] = (string) $body['secret_token'];
             }
-            if (isset($body['max_connections'])) {
+            if (isset($body['max_connections']) && $body['max_connections'] !== '') {
                 $params['max_connections'] = (int) $body['max_connections'];
             }
             if (!empty($body['ip_address'])) {
@@ -872,6 +1128,50 @@ function handleHttpRequest(): never
         sendJsonResponse(['results' => $responses], 200);
     }
 
+    if (in_array($action, ['commands_info', 'commands_set', 'commands_delete'], true)) {
+        $cmdAction = substr($action, strlen('commands_'));
+        $commands = [];
+        if ($cmdAction === 'set') {
+            try {
+                $commands = parseCommandSpecs($body['commands'] ?? []);
+            } catch (InvalidArgumentException $e) {
+                sendJsonResponse(['error' => $e->getMessage()], 400);
+            }
+            if ($commands === []) {
+                sendJsonResponse(['error' => 'Provide at least one command entry.'], 400);
+            }
+        }
+        $responses = runCommandsBatch($tokens, $cmdAction, $client, $commands, $workers, $mask);
+        sendJsonResponse(['results' => $responses], 200);
+    }
+
+    if ($action === 'send_message') {
+        $chatId = trim((string) ($body['chat_id'] ?? ''));
+        $text = (string) ($body['text'] ?? '');
+        if ($chatId === '' || $text === '') {
+            sendJsonResponse(['error' => 'Both "chat_id" and "text" are required.'], 400);
+        }
+        $payload = ['chat_id' => $chatId, 'text' => $text];
+        if (!empty($body['parse_mode'])) {
+            $payload['parse_mode'] = (string) $body['parse_mode'];
+        }
+        if (filter_var($body['silent'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            $payload['disable_notification'] = true;
+        }
+        $resp = $client->call($tokens[0], 'sendMessage', $payload);
+        sendJsonResponse($resp, ($resp['ok'] ?? false) ? 200 : 400);
+    }
+
+    if ($action === 'updates') {
+        $limit = max(1, min((int) ($body['limit'] ?? 10), 100));
+        $payload = ['limit' => $limit, 'timeout' => 0];
+        if (isset($body['offset']) && $body['offset'] !== '') {
+            $payload['offset'] = (int) $body['offset'];
+        }
+        $resp = $client->call($tokens[0], 'getUpdates', $payload);
+        sendJsonResponse($resp, ($resp['ok'] ?? false) ? 200 : 400);
+    }
+
     sendJsonResponse(['error' => "Unknown action: {$action}"], 400);
 }
 
@@ -883,15 +1183,22 @@ function printCliHelp(): void
     $help = <<<TXT
 TokenChecker PHP CLI v%s
 
+Run with no arguments in an interactive terminal to open the guided menu.
+
 Usage:
   php checker.php --action=check (--input=<file|-> | --token=<token>) [options]
-  php checker.php --action=webhook-info (--input=<file|-> | --token=<token>) [options]
-  php checker.php --action=webhook-set (--input=<file|-> | --token=<token>) --url=<https://...> [options]
-  php checker.php --action=webhook-delete (--input=<file|-> | --token=<token>) [options]
+  php checker.php --action=inspect (--input=<file|-> | --token=<token>) [options]
+  php checker.php --action=webhook-info|webhook-set|webhook-delete (...)
+  php checker.php --action=commands-info|commands-set|commands-delete (...)
+  php checker.php --action=send-message --token=<token> --chat-id=<id> --text=<msg>
+  php checker.php --action=updates --token=<token> [--limit=10]
+  php checker.php --action=extract --input=<file|-> [--check] [--output=<file>]
 
 Options:
-  --action=<name>          check | webhook-info | webhook-set | webhook-delete (default: check)
-  --input=<path|->         Path to token file (or '-' for stdin)
+  --action=<name>          check | inspect | webhook-info | webhook-set | webhook-delete |
+                           commands-info | commands-set | commands-delete | send-message |
+                           updates | extract | menu
+  --input=<path|->         Path to token/raw file (or '-' for stdin)
   --token=<token>          Single Telegram bot token
   --output=<path|->        Output file path (or '-' for stdout)
   --mode=<mode>            tokens | getme | webhook | full (default: tokens)
@@ -901,6 +1208,13 @@ Options:
   --max-connections=<n>    Max simultaneous webhook connections (1-100)
   --ip-address=<ip>        Fixed webhook IP address
   --drop-pending           Drop pending updates on webhook-set / webhook-delete
+  --commands=<spec>        Comma-separated 'name=desc' pairs for commands-set
+  --chat-id=<id>           Target chat ID or @username for send-message
+  --text=<msg>             Message text for send-message
+  --parse-mode=<mode>      HTML | Markdown | MarkdownV2
+  --silent                 Send message silently
+  --limit=<n>              Max updates to fetch (1-100, default: 10)
+  --check                  Validate extracted tokens right after extract
   --workers=<n>            Concurrent cURL workers (1-50, default: 10)
   --timeout=<sec>          Request timeout in seconds (default: 10)
   --retries=<n>            Retry attempts on transient/429 errors (default: 2)
@@ -916,10 +1230,132 @@ TXT;
 }
 
 /**
+ * Interactive PHP CLI menu when invoked without arguments in a TTY.
+ */
+function runInteractiveCliMenu(?string $defaultProxy = null): int
+{
+    $proxy = $defaultProxy;
+    echo "=== TokenChecker PHP v" . TOKENCHECKER_VERSION . " Interactive Console ===\n";
+
+    while (true) {
+        echo "\nChoose an action:\n"
+            . "  1) Quick Inspect Bot (Profile + Webhook + Commands)\n"
+            . "  2) Check Tokens from File\n"
+            . "  3) Webhook Manager (Info / Set / Delete)\n"
+            . "  4) Bot Commands Manager (Info / Set / Delete)\n"
+            . "  5) Send Test Message\n"
+            . "  6) Peek Pending Updates\n"
+            . "  7) Extract Tokens from Raw Log/Text File\n"
+            . "  8) Set Proxy (current: " . ($proxy ?? 'None') . ")\n"
+            . "  0) Exit\n\nSelect [0-8]: ";
+
+        $choice = trim((string) fgets(STDIN));
+        if ($choice === '0' || $choice === '') {
+            return 0;
+        }
+        if ($choice === '8') {
+            echo "Proxy URL (blank to clear): ";
+            $newProxy = trim((string) fgets(STDIN));
+            $proxy = $newProxy !== '' ? $newProxy : null;
+            echo "Proxy updated to: " . ($proxy ?? 'None') . "\n";
+            continue;
+        }
+
+        $client = new TelegramClient(DEFAULT_TIMEOUT, $proxy, DEFAULT_RETRIES);
+
+        if ($choice === '1') {
+            echo "Bot token: ";
+            $token = trim((string) fgets(STDIN));
+            if ($token !== '') {
+                echo json_encode(inspectBot($client, $token), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+            }
+        } elseif ($choice === '2') {
+            echo "Tokens file path: ";
+            $path = trim((string) fgets(STDIN));
+            if ($path === '' || !is_readable($path)) {
+                echo "Error: File not readable.\n";
+                continue;
+            }
+            echo "Mode (tokens/getme/webhook/full) [full]: ";
+            $mode = trim((string) fgets(STDIN)) ?: 'full';
+            echo "Format (txt/json/csv) [json]: ";
+            $fmt = trim((string) fgets(STDIN)) ?: 'json';
+            $parsed = parseTokensFromText((string) file_get_contents($path));
+            $results = checkTokensBatch($parsed['tokens'], $client, DEFAULT_WORKERS, true, in_array($mode, ['webhook', 'full'], true));
+            echo formatResults($results, $mode, $fmt, false, $parsed['duplicates']);
+        } elseif ($choice === '3') {
+            echo "Webhook action (info/set/delete) [info]: ";
+            $sub = strtolower(trim((string) fgets(STDIN)) ?: 'info');
+            echo "Bot token: ";
+            $token = trim((string) fgets(STDIN));
+            $params = [];
+            if ($sub === 'set') {
+                echo "HTTPS URL: ";
+                $params['url'] = trim((string) fgets(STDIN));
+                echo "Drop pending updates? (y/N): ";
+                $params['drop_pending_updates'] = strtolower(trim((string) fgets(STDIN))) === 'y';
+            } elseif ($sub === 'delete') {
+                echo "Drop pending updates? (y/N): ";
+                $params['drop_pending_updates'] = strtolower(trim((string) fgets(STDIN))) === 'y';
+            }
+            echo json_encode(runWebhookBatch([$token], $sub, $client, $params), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } elseif ($choice === '4') {
+            echo "Commands action (info/set/delete) [info]: ";
+            $sub = strtolower(trim((string) fgets(STDIN)) ?: 'info');
+            echo "Bot token: ";
+            $token = trim((string) fgets(STDIN));
+            $cmds = [];
+            if ($sub === 'set') {
+                echo "Commands (name=desc, comma-separated): ";
+                $cmds = parseCommandSpecs(trim((string) fgets(STDIN)));
+            }
+            echo json_encode(runCommandsBatch([$token], $sub, $client, $cmds), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } elseif ($choice === '5') {
+            echo "Bot token: ";
+            $token = trim((string) fgets(STDIN));
+            echo "Chat ID or @username: ";
+            $chatId = trim((string) fgets(STDIN));
+            echo "Message text: ";
+            $text = trim((string) fgets(STDIN));
+            echo json_encode($client->call($token, 'sendMessage', ['chat_id' => $chatId, 'text' => $text]), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } elseif ($choice === '6') {
+            echo "Bot token: ";
+            $token = trim((string) fgets(STDIN));
+            echo json_encode($client->call($token, 'getUpdates', ['limit' => 10, 'timeout' => 0]), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } elseif ($choice === '7') {
+            echo "Raw file path: ";
+            $path = trim((string) fgets(STDIN));
+            if ($path !== '' && is_readable($path)) {
+                $ext = extractTokensFromRawText((string) file_get_contents($path));
+                echo "Found " . count($ext['tokens']) . " unique token(s) ({$ext['duplicates']} duplicates).\n";
+                foreach ($ext['tokens'] as $t) {
+                    echo "  {$t}\n";
+                }
+            } else {
+                echo "Error: File not readable.\n";
+            }
+        }
+    }
+}
+
+/**
  * Run PHP CLI entrypoint.
  */
 function runCli(): int
 {
+    global $argc;
+    $defaultProxy = envDefaultProxy();
+    $defaultWorkers = envDefaultInt('TOKENCHECKER_WORKERS', DEFAULT_WORKERS, 1, MAX_WORKERS);
+    $defaultTimeout = envDefaultInt('TOKENCHECKER_TIMEOUT', DEFAULT_TIMEOUT, 1, 60);
+
+    if ($argc <= 1) {
+        if (function_exists('stream_isatty') && @stream_isatty(STDIN)) {
+            return runInteractiveCliMenu($defaultProxy);
+        }
+        printCliHelp();
+        return 0;
+    }
+
     $opts = getopt('', [
         'action:',
         'input:',
@@ -932,6 +1368,13 @@ function runCli(): int
         'max-connections:',
         'ip-address:',
         'drop-pending',
+        'commands:',
+        'chat-id:',
+        'text:',
+        'parse-mode:',
+        'silent',
+        'limit:',
+        'check',
         'workers:',
         'timeout:',
         'retries:',
@@ -954,10 +1397,14 @@ function runCli(): int
     }
 
     $action = strtolower((string) ($opts['action'] ?? 'check'));
-    $workers = max(1, min((int) ($opts['workers'] ?? DEFAULT_WORKERS), MAX_WORKERS));
-    $timeout = max(1, (int) ($opts['timeout'] ?? DEFAULT_TIMEOUT));
+    if ($action === 'menu') {
+        return runInteractiveCliMenu(isset($opts['proxy']) ? (string) $opts['proxy'] : $defaultProxy);
+    }
+
+    $workers = max(1, min((int) ($opts['workers'] ?? $defaultWorkers), MAX_WORKERS));
+    $timeout = max(1, (int) ($opts['timeout'] ?? $defaultTimeout));
     $retries = max(0, (int) ($opts['retries'] ?? DEFAULT_RETRIES));
-    $proxy = isset($opts['proxy']) ? (string) $opts['proxy'] : null;
+    $proxy = isset($opts['proxy']) ? (string) $opts['proxy'] : $defaultProxy;
     $mask = isset($opts['mask']);
     $quiet = isset($opts['quiet']);
     $checkFormat = !isset($opts['no-format-check']);
@@ -981,6 +1428,41 @@ function runCli(): int
         return 2;
     }
 
+    $client = new TelegramClient($timeout, $proxy, $retries);
+
+    if ($action === 'extract') {
+        $extracted = extractTokensFromRawText($rawText);
+        $tokens = $extracted['tokens'];
+        $duplicates = $extracted['duplicates'];
+        if ($tokens === []) {
+            fwrite(STDERR, "Error: No Telegram bot tokens found in input.\n");
+            return 1;
+        }
+        $outputPath = isset($opts['output']) ? (string) $opts['output'] : null;
+
+        if (isset($opts['check'])) {
+            $mode = strtolower((string) ($opts['mode'] ?? 'tokens'));
+            $format = strtolower((string) ($opts['format'] ?? 'txt'));
+            $results = checkTokensBatch($tokens, $client, $workers, true, in_array($mode, ['webhook', 'full'], true));
+            $rendered = formatResults($results, $mode, $format, $mask, $duplicates);
+            if ($outputPath !== null && $outputPath !== '-') {
+                file_put_contents($outputPath, $rendered);
+            } else {
+                echo $rendered;
+            }
+            return 0;
+        }
+
+        $lines = array_map(static fn(string $t): string => $mask ? maskToken($t) : $t, $tokens);
+        $rendered = implode("\n", $lines) . "\n";
+        if ($outputPath !== null && $outputPath !== '-') {
+            file_put_contents($outputPath, $rendered);
+        } else {
+            echo $rendered;
+        }
+        return 0;
+    }
+
     $parsed = parseTokensFromText($rawText);
     $tokens = $parsed['tokens'];
     $duplicates = $parsed['duplicates'];
@@ -989,8 +1471,6 @@ function runCli(): int
         fwrite(STDERR, "Error: No tokens found to process.\n");
         return 1;
     }
-
-    $client = new TelegramClient($timeout, $proxy, $retries);
 
     if ($action === 'check') {
         $mode = strtolower((string) ($opts['mode'] ?? 'tokens'));
@@ -1061,6 +1541,20 @@ function runCli(): int
         return ($validCount > 0 || $errorCount === 0) ? 0 : 1;
     }
 
+    if ($action === 'inspect') {
+        $items = [];
+        foreach ($tokens as $tok) {
+            $items[] = inspectBot($client, $tok, $mask);
+        }
+        echo json_encode(count($items) === 1 ? $items[0] : $items, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+        foreach ($items as $item) {
+            if ($item['ok']) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
     if (in_array($action, ['webhook-info', 'webhook-set', 'webhook-delete'], true)) {
         $whAction = substr($action, strlen('webhook-'));
         $params = [];
@@ -1112,6 +1606,57 @@ function runCli(): int
             }
         }
         return 0;
+    }
+
+    if (in_array($action, ['commands-info', 'commands-set', 'commands-delete'], true)) {
+        $cmdAction = substr($action, strlen('commands-'));
+        $commands = [];
+        if ($cmdAction === 'set') {
+            try {
+                $commands = parseCommandSpecs((string) ($opts['commands'] ?? ''));
+            } catch (InvalidArgumentException $e) {
+                fwrite(STDERR, "Error: {$e->getMessage()}\n");
+                return 2;
+            }
+            if ($commands === []) {
+                fwrite(STDERR, "Error: --commands is required for commands-set.\n");
+                return 2;
+            }
+        }
+        $responses = runCommandsBatch($tokens, $cmdAction, $client, $commands, $workers, $mask);
+        echo json_encode($responses, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+        foreach ($responses as $item) {
+            if (!$item['ok']) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if ($action === 'send-message') {
+        $chatId = trim((string) ($opts['chat-id'] ?? ''));
+        $text = (string) ($opts['text'] ?? '');
+        if ($chatId === '' || $text === '') {
+            fwrite(STDERR, "Error: --chat-id and --text are required for send-message.\n");
+            return 2;
+        }
+        $payload = ['chat_id' => $chatId, 'text' => $text];
+        if (isset($opts['parse-mode'])) {
+            $payload['parse_mode'] = (string) $opts['parse-mode'];
+        }
+        if (isset($opts['silent'])) {
+            $payload['disable_notification'] = true;
+        }
+        $resp = $client->call($tokens[0], 'sendMessage', $payload);
+        echo json_encode($resp, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+        return ($resp['ok'] ?? false) ? 0 : 1;
+    }
+
+    if ($action === 'updates') {
+        $limit = max(1, min((int) ($opts['limit'] ?? 10), 100));
+        $resp = $client->call($tokens[0], 'getUpdates', ['limit' => $limit, 'timeout' => 0]);
+        echo json_encode($resp, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+        return ($resp['ok'] ?? false) ? 0 : 1;
     }
 
     fwrite(STDERR, "Error: Unknown --action '{$action}'.\n");

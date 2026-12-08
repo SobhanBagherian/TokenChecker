@@ -128,6 +128,18 @@ def _make_handler(state: _MockTelegramState):
                     self._send_json(401, {"ok": False, "description": "Unauthorized"})
                 return
 
+            if method == "getMyCommands":
+                self._send_json(200, {"ok": True, "result": [{"command": "start", "description": "Start bot"}]})
+                return
+
+            if method == "getMyName":
+                self._send_json(200, {"ok": True, "result": {"name": "AlphaBot Pro"}})
+                return
+
+            if method == "getMyDescription":
+                self._send_json(200, {"ok": True, "result": {"description": "Test automation bot"}})
+                return
+
             self._send_json(404, {"ok": False, "description": "Unknown method"})
 
         def do_POST(self) -> None:
@@ -146,6 +158,15 @@ def _make_handler(state: _MockTelegramState):
                 self._send_json(200, {"ok": True, "result": True, "description": "Webhook was set"})
             elif method == "deleteWebhook":
                 self._send_json(200, {"ok": True, "result": True, "description": "Webhook was deleted"})
+            elif method in ("setMyCommands", "deleteMyCommands"):
+                self._send_json(200, {"ok": True, "result": True})
+            elif method == "sendMessage":
+                self._send_json(200, {"ok": True, "result": {"message_id": 777, "text": payload.get("text", "")}})
+            elif method == "getUpdates":
+                self._send_json(200, {
+                    "ok": True,
+                    "result": [{"update_id": 101, "message": {"chat": {"id": 55, "type": "private"}, "from": {"username": "tester"}, "text": "/start"}}],
+                })
             else:
                 self._send_json(404, {"ok": False, "description": "Unknown method"})
 
@@ -283,6 +304,33 @@ class TestTokenCheckerPython(unittest.TestCase):
                 self.assertEqual(data["summary"]["invalid"], 1)
         finally:
             tc.TELEGRAM_API_BASE = orig_base
+
+    def test_inspect_commands_send_updates_and_extract(self) -> None:
+        with tc.TelegramAPIClient(api_base=self.base_url) as client:
+            profile = tc.inspect_bot(client, VALID_TOKEN_1, mask=True)
+            self.assertTrue(profile["ok"])
+            self.assertEqual(profile["name"], "AlphaBot Pro")
+            self.assertEqual(profile["description"], "Test automation bot")
+            self.assertEqual(profile["commands"][0]["command"], "start")
+            self.assertEqual(profile["webhook"]["url"], "https://example.com/hook1")
+
+            cmds = tc.parse_command_specs(["/Start=Begin", "help:Show help"])
+            self.assertEqual(cmds, [{"command": "start", "description": "Begin"}, {"command": "help", "description": "Show help"}])
+            cmd_resp = client.call(VALID_TOKEN_1, "setMyCommands", {"commands": cmds})
+            self.assertTrue(cmd_resp["ok"])
+
+            send_resp = client.call(VALID_TOKEN_1, "sendMessage", {"chat_id": "55", "text": "ping"})
+            self.assertTrue(send_resp["ok"])
+            self.assertEqual(send_resp["result"]["message_id"], 777)
+
+            upd_resp = client.call(VALID_TOKEN_1, "getUpdates", {"limit": 5, "timeout": 0})
+            self.assertTrue(upd_resp["ok"])
+            self.assertEqual(upd_resp["result"][0]["update_id"], 101)
+
+        raw_log = f"BOT_TOKEN={VALID_TOKEN_1}\nbackup={VALID_TOKEN_1}\nother={VALID_TOKEN_2} ok\n"
+        extracted, dups = tc.extract_tokens_from_text(raw_log)
+        self.assertEqual(dups, 1)
+        self.assertEqual(extracted, [VALID_TOKEN_1, VALID_TOKEN_2])
 
 
 if __name__ == "__main__":

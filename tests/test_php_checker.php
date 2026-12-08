@@ -40,6 +40,17 @@ $parsed = parseTokensFromText("  # comment\n\n  {$validToken}  \n{$validToken}\n
 assertSameValue(1, $parsed['duplicates'], 'Should count 1 duplicate');
 assertSameValue([$validToken, $badToken], $parsed['tokens'], 'Should keep unique tokens in order');
 
+// 2b. Raw text token extraction & command spec parsing
+$extracted = extractTokensFromRawText("ENV BOT_TOKEN={$validToken} other={$validToken} invalid=123:abc");
+assertSameValue(1, $extracted['duplicates'], 'Extractor counts duplicate tokens');
+assertSameValue([$validToken], $extracted['tokens'], 'Extractor extracts unique valid-pattern tokens');
+
+$parsedCmds = parseCommandSpecs("/Start=Begin\nhelp:Show help");
+assertSameValue([
+    ['command' => 'start', 'description' => 'Begin'],
+    ['command' => 'help', 'description' => 'Show help'],
+], $parsedCmds, 'Command specs parser normalizes command names and descriptions');
+
 // 3. Output formatting (json, csv, txt)
 $sampleResults = [
     [
@@ -123,6 +134,23 @@ try {
     $postJson = json_decode($postBody, true);
     assertSameValue(1, $postJson['summary']['invalid'] ?? null, 'POST check handles invalid format');
     assertSameValue(1, $postJson['summary']['duplicates_skipped'] ?? null, 'POST check deduplicates');
+
+    // 5d. POST JSON extract endpoint
+    $extCtx = stream_context_create([
+        'http' => [
+            'method' => 'POST',
+            'header' => "Content-Type: application/json\r\n",
+            'content' => json_encode(['action' => 'extract', 'raw_text' => "token={$validToken} dup={$validToken}"]),
+            'ignore_errors' => true,
+        ],
+    ]);
+    $extJson = json_decode((string) file_get_contents("http://127.0.0.1:{$port}/checker.php", false, $extCtx), true);
+    assertSameValue(1, $extJson['extracted_count'] ?? null, 'POST extract finds 1 unique token');
+    assertSameValue(1, $extJson['duplicates_skipped'] ?? null, 'POST extract counts duplicate');
+
+    // 5e. Web dashboard index.php renders cleanly
+    $uiHtml = (string) file_get_contents("http://127.0.0.1:{$port}/index.php", false, $ctx);
+    assertTrue(str_contains($uiHtml, 'TokenChecker Dashboard'), 'Web dashboard index.php loads');
 } finally {
     if ($pid > 0) {
         exec("kill {$pid} 2>/dev/null");
