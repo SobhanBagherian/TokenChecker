@@ -1,0 +1,3 @@
+requests>=2.31.0
+# Optional SOCKS5 proxy support:
+# PySocks>=1.7.1

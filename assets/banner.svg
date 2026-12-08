@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#07111a"/>
+      <stop offset="55%" stop-color="#0b1b29"/>
+      <stop offset="100%" stop-color="#07131d"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00bcd4"/>
+      <stop offset="100%" stop-color="#4dd0e1"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#00bcd4" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" rx="16" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="16" fill="url(#grid)"/>
+  <rect x="8" y="8" width="1184" height="304" rx="12" fill="none" stroke="#00bcd4" stroke-opacity="0.35" stroke-width="1.5"/>
+
+  <!-- Left decorative shield / bot-token & checkmark icon -->
+  <g transform="translate(88, 72)">
+    <polygon points="88,0 164,44 164,132 88,176 12,132 12,44" fill="#0b2233" stroke="#00bcd4" stroke-width="2.5"/>
+    <!-- Key / Token ring + shield check -->
+    <circle cx="88" cy="88" r="46" fill="none" stroke="#4dd0e1" stroke-width="2.2"/>
+    <path d="M 65 90 L 81 106 L 113 71" fill="none" stroke="#00bcd4" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="88" cy="0" r="4" fill="#4dd0e1"/>
+    <circle cx="164" cy="44" r="4" fill="#4dd0e1"/>
+    <circle cx="164" cy="132" r="4" fill="#4dd0e1"/>
+    <circle cx="88" cy="176" r="4" fill="#4dd0e1"/>
+    <circle cx="12" cy="132" r="4" fill="#4dd0e1"/>
+    <circle cx="12" cy="44" r="4" fill="#4dd0e1"/>
+  </g>
+
+  <!-- Main Title -->
+  <text x="300" y="128" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="3" fill="#ffffff">TOKEN<tspan fill="url(#cyanGrad)">CHECKER</tspan></text>
+
+  <!-- Subtitle -->
+  <text x="302" y="172" font-family="monospace" font-size="22" fill="#b2ebf2">Concurrent Telegram Bot Token Validator &amp; Webhook Manager</text>
+
+  <!-- Feature Pills -->
+  <g transform="translate(302, 202)" font-family="monospace" font-size="14" font-weight="bold">
+    <rect x="0" y="0" width="164" height="32" rx="6" fill="#0d2a3a" stroke="#00bcd4" stroke-opacity="0.6"/>
+    <text x="82" y="21" text-anchor="middle" fill="#4dd0e1">CONCURRENT CHECK</text>
+
+    <rect x="178" y="0" width="150" height="32" rx="6" fill="#0d2a3a" stroke="#00bcd4" stroke-opacity="0.6"/>
+    <text x="253" y="21" text-anchor="middle" fill="#4dd0e1">GETME + WEBHOOK</text>
+
+    <rect x="342" y="0" width="142" height="32" rx="6" fill="#0d2a3a" stroke="#00bcd4" stroke-opacity="0.6"/>
+    <text x="413" y="21" text-anchor="middle" fill="#4dd0e1">JSON / CSV / TXT</text>
+
+    <rect x="498" y="0" width="142" height="32" rx="6" fill="#0d2a3a" stroke="#00bcd4" stroke-opacity="0.6"/>
+    <text x="569" y="21" text-anchor="middle" fill="#4dd0e1">PYTHON + PHP 8</text>
+  </g>
+
+  <!-- Right subtle corner text -->
+  <text x="1164" y="294" text-anchor="end" font-family="monospace" font-size="13" fill="#00bcd4" fill-opacity="0.65">github.com/SobhanBagherian/TokenChecker</text>
+</svg>
